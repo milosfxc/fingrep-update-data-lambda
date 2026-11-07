@@ -335,6 +335,7 @@ def insert_minute_bars_for_date(tickers: dict[str,int], date_obj: date, flat_fil
     else:
         check_duplicate = True
         for ticker, share_id in tickers.items():
+            print(ticker)
             data = polygon_service.request_aggregate_bars(ticker=ticker, timeframe="minute", multiplier=1, date_start=date_start, date_end=date_end, limit=50000)
             if data is None or 'results' not in data: continue
             for ohlcv_dict in data['results']:

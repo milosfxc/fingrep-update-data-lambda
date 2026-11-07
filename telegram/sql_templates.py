@@ -119,3 +119,5 @@ top_5p_change_conv3 = """
       AND change_index >= qnt_threshold
     ORDER BY ticker;
 """
+
+

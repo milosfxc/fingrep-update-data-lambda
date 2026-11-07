@@ -35,16 +35,21 @@ def upsert_grouped_daily(df: pd.DataFrame, table_name: str):
             # Delete only if duplicates exist
             is_duplicate = bool(conn.execute(check_query))
             if is_duplicate:
-                repair_d_aggregates(df=df, timeframes=['D', 'W', 'M', 'Q'])
+                delete_d_aggregates(df=df, timeframes=['D'])
             # Insert new rows
             insert_query = f"INSERT INTO {table_name} ({', '.join(df.columns)}) VALUES"
             conn.execute(insert_query, df.to_dict('records'))
+            # Repair higher timeframes
+            if is_duplicate:
+                delete_d_aggregates(df=df, timeframes=['W', 'M', 'Q'])
+                insert_d_aggregates(df=df, timeframes=['W', 'M', 'Q'])
 
     except Exception as e:
         logger.error(f"upsert_dataframe: {e}")
         raise
 
-def repair_d_aggregates(df: pd.DataFrame, timeframes: list[str]):
+
+def delete_d_aggregates(df: pd.DataFrame, timeframes: list[str]):
     try:
         date_obj = df["date"].iloc[0]
         period_map = {
@@ -67,6 +72,54 @@ def repair_d_aggregates(df: pd.DataFrame, timeframes: list[str]):
 
     except Exception as e:
         logger.exception(f"#repair_timeframe: {e}")
+
+
+
+def insert_d_aggregates(df: pd.DataFrame, timeframes: list[str]):
+    period_config = {
+        "W": ("toStartOfWeek(date, 1)", "W-SUN"),
+        "M": ("toStartOfMonth(date)", "M"),
+        "Q": ("toStartOfQuarter(date)", "Q"),
+    }
+
+    try:
+        with clickhouse_local_connection() as conn:
+            for tf in timeframes:
+                period_expr, pandas_period = period_config[tf]
+                table = f"timeframe_{tf.lower()}_states"
+
+                affected_keys = {
+                    (int(share_id), pd.Timestamp(date_obj).to_period(pandas_period).start_time.date())
+                    for share_id, date_obj in zip(df["share_id"], df["date"])
+                }
+
+                keys_sql = ", ".join(
+                    f"({share_id}, '{period_start}')"
+                    for share_id, period_start in sorted(affected_keys)
+                )
+
+                conn.execute(f"""
+                    INSERT INTO {table}
+                    SELECT
+                        share_id,
+                        {period_expr} AS timeframe_start,
+                        argMinState(open, date) AS open_state,
+                        maxState(high) AS high_state,
+                        minState(low) AS low_state,
+                        argMaxState(close, date) AS close_state,
+                        sumState(volume) AS volume_state,
+                        sumState(
+                            toFloat64(vwap) * toFloat64(volume)
+                        ) AS vwap_num_state
+                    FROM timeframe_d
+                    WHERE (share_id, {period_expr}) IN ({keys_sql})
+                    GROUP BY share_id, timeframe_start
+                """)
+
+    except Exception:
+        logger.exception("insert_d_aggregates failed")
+        raise
+
 
 
 def upsert_daily_aggregates(data: list[dict], table_name: str, share_id: int):
@@ -268,6 +321,7 @@ def query_by_template(template: str, template_params: dict):
     try:
         with clickhouse_local_connection() as conn:
             template = template.format(**template_params)
+            print(template)
             return conn.execute(template)
     except Exception as e:
         logger.error(f'query_by_template: {e}')

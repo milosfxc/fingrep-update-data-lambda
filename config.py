@@ -1,19 +1,22 @@
 import os
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 from logging_utils import ColorFormatter,setup_logger
 from ConnType import DBLocation
 import logging
 from edgar import set_identity
 # stock market data config
-days = 2 # Offset from current date
+days_range = ['2026-06-01', '2026-06-30']
+days = 1 # Offset from current date
 years = 5 # OHLCV daily data
 days_1m = 5 # OHLCV 1m data
+start_date_1m = date(2026, 6, 1)
 date_from = datetime.utcnow().replace(tzinfo=timezone.utc).date() - timedelta(days=365 * years)
+INSERT_GROUPED_DAILY_BARS = True
 ENABLE_UPDATE_EXISTING_TICKERS_1M_TIMEFRAME = True
 ENABLE_FLAT_FILE_1M_TIMEFRAME = True
 ENABLE_INSERT_NEW_TICKERS_1M_TIMEFRAME = True
 ENABLE_INSERT_NEW_TICKERS = True
-INSERT_NEW_TICKERS_LIMIT = 100 # insertion limit
+INSERT_NEW_TICKERS_LIMIT = 5 # insertion limit
 ENABLE_MB = False
 ENABLE_MB_HISTORICAL = False # false updates market breadth for the current day, true updates for the last 100 days
 ENABLE_MARKET_METRICS = False
