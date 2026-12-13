@@ -180,7 +180,7 @@ def delete_aggregate_bars(share_id: int, table_name: str | list[str]) -> bool:
         )
         return False
 
-def insert_timeframe_1m(insert_list:list[dict], date_obj: date = None, share_id: int = None, check_duplicates: bool = True):
+def insert_timeframe_1m(insert_list:list[dict], date_obj: date = None, share_id: int = None, check_duplicates: bool = True, chunk_size: int = 5_000):
     if not insert_list:
         return
     try:
@@ -191,8 +191,8 @@ def insert_timeframe_1m(insert_list:list[dict], date_obj: date = None, share_id:
                 if is_duplicated:
                     repair_1m_aggregates(date_obj, share_id)
             # Insert timeframes in batches
-            for i in range(0, len(insert_list), 5000):
-                insert_list_chunk = insert_list[i:i + 5000]
+            for i in range(0, len(insert_list), chunk_size):
+                insert_list_chunk = insert_list[i:i + chunk_size]
                 data = [
                     (
                         r["share_id"],
@@ -219,11 +219,12 @@ def repair_1m_aggregates(date_obj: date = None, share_id: int = None):
     try:
         with clickhouse_local_connection() as conn:
             conn.execute("SET mutations_sync = 1")
+            timeframes = ['1m', '2m', '3m', '5m', '10m', '15m', '30m', '1h', '1h_rth', '2h', '2h_rth', '3h', '3h_rth', '4h', '4h_rth', 'da']
             # Delete by date
             if date_obj:
                 datetime_start = f'{date_obj} 00:00:00'
                 datetime_end = f'{date_obj + timedelta(days=1)} 00:00:00'
-                for tf in ['1m', '2m', '3m', '5m', '10m', '15m', '30m', '1h', '2h', '3h', '4h', 'da']:
+                for tf in timeframes:
                     if tf.endswith(('m', 'h')):
                         table_suffix, datetime_col = ('1m', 'datetime') if tf == '1m' else (f'{tf}_states', 'timeframe_start')
                         conn.execute(f"ALTER TABLE timeframe_{table_suffix} DELETE WHERE {datetime_col} >= '{datetime_start}' AND {datetime_col} < '{datetime_end}'")
@@ -231,7 +232,7 @@ def repair_1m_aggregates(date_obj: date = None, share_id: int = None):
                         conn.execute(f"ALTER TABLE timeframe_{tf}_states DELETE WHERE timeframe_start = '{date_obj}'")
             # Delete by share_id
             else:
-                for tf in ['1m', '5m', '15m', '30m', '1h', 'da']:
+                for tf in timeframes:
                     table_suffix = '1m' if tf == '1m' else f'{tf}_states'
                     conn.execute(f"ALTER TABLE timeframe_{table_suffix} DELETE WHERE share_id = {share_id}")
     except Exception as e:

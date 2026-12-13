@@ -17,7 +17,7 @@ import finviz
 from fundamentals_service import get_company_fundamentals
 import polygon_service
 import utils
-from ta_utils import rsi_tv_new_tickers, rsi_tv_existing_tickers
+from ta_utils import rsi_tv_existing_tickers
 from utils import get_utc_date, is_number
 from db_ops_v2 import upsert_data_smart
 pd.set_option('display.max_rows', None)  # Show all rows
@@ -74,8 +74,8 @@ def get_and_insert_aggregated_bars(ticker, ticker_id, date_from, limit):
         clickhouse_service.upsert_daily_aggregates(df_aggregated_daily.to_dict(orient='records'), 'timeframe_d', ticker_id)
 
 
-def insert_grouped_daily_bars(df):
-    df['date'] = pd.to_datetime(df['t'], unit='ms').dt.date
+def insert_grouped_daily_bars(df: pd.DataFrame, dt: date):
+    df['date'] = dt
     df = df.drop(['T', 'n', 't'], axis=1)
     df['id'] = df['id'].astype(int)
     df.rename(columns={'v': 'volume', 'o': 'open', 'c': 'close', 'h': 'high', 'l': 'low', 'id': 'share_id', 'vw': 'vwap'}, inplace=True)
@@ -331,7 +331,7 @@ def insert_minute_bars_for_date(tickers: dict[str,int], date_obj: date, flat_fil
         )
         df = df.drop(['ticker', 'window_start', 'transactions'])
         df = df.sort(['share_id', 'datetime'])
-        clickhouse_service.insert_timeframe_1m(insert_list=df.to_dicts(), date_obj=date_obj, check_duplicates=True)
+        clickhouse_service.insert_timeframe_1m(insert_list=df.to_dicts(), date_obj=date_obj, check_duplicates=True, chunk_size=500_000)
     else:
         check_duplicate = True
         for ticker, share_id in tickers.items():
@@ -342,12 +342,12 @@ def insert_minute_bars_for_date(tickers: dict[str,int], date_obj: date, flat_fil
                 bar_datetime = datetime.fromtimestamp(ohlcv_dict['t'] / 1000, timezone.utc).replace(tzinfo=None)
                 insert_dict = _build_bar_dict(ohlcv_dict, share_id,bar_datetime, market_open_utc, market_close_utc)
                 insert_list.append(insert_dict)
-            if len(insert_list) > 10000:
+            if len(insert_list) > 10_000:
                 clickhouse_service.insert_timeframe_1m(insert_list=insert_list, date_obj=date_obj,
                                                        check_duplicates=check_duplicate)
                 check_duplicate = False
                 insert_list.clear()
-        clickhouse_service.insert_timeframe_1m(insert_list=insert_list, date_obj=date_obj, check_duplicates=check_duplicate)
+        clickhouse_service.insert_timeframe_1m(insert_list=insert_list, date_obj=date_obj, check_duplicates=check_duplicate, chunk_size=10_000)
 
 
 def insert_minute_bars_for_ticker(ticker: str, share_id: int, date_start: date, date_end: date):

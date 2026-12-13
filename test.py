@@ -1,3 +1,4 @@
+import time
 
 import config
 import fingrep_service
@@ -11,7 +12,9 @@ if __name__ == "__main__":
     # for ticker, share_id in get_existing_tickers().items():
     #     print(ticker)
         # insert_minute_bars_for_ticker(ticker, share_id,  date(2026, 11, 2), date(2026, 11, 3))
-    #insert_minute_bars_for_date(get_existing_tickers(), date(2026, 11, 4), True)
+    ts = time.perf_counter()
+    insert_minute_bars_for_date(get_existing_tickers(), date(2026, 10, 27), True)
+    print(time.perf_counter() - ts)
     # start_date, end_date = datetime.strptime(config.days_range[0], "%Y-%m-%d").date(), datetime.strptime(config.days_range[1],
     #                                                                                               "%Y-%m-%d").date()
     # curr_date = utils.get_utc_date(days=0, as_str=False)
@@ -22,4 +25,4 @@ if __name__ == "__main__":
     #     print(utils.get_utc_date(config.days,as_str=False))
     #     print("######")
     #     start_date += timedelta(days=1)
-    fingrep_service.get_splits()
+    # fingrep_service.get_splits()

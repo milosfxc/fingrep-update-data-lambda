@@ -9,4 +9,4 @@ if __name__ == '__main__':
         df_grouped_daily['id'] = df_grouped_daily['T'].map(existing_tickers)
         df_grouped_daily_existing = df_grouped_daily.dropna(subset=['id'])
         # Importing data for existing tickers
-        insert_grouped_daily_bars(df_grouped_daily_existing.copy())
+        insert_grouped_daily_bars(df_grouped_daily_existing.copy(), get_utc_date(days=0, as_str=False))
