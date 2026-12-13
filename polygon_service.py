@@ -215,7 +215,7 @@ def batch_requests(tickers:list, request_function: callable,batch_size:int, date
 
 
 @retry(exceptions=requests.RequestException, tries=3, delay=1, backoff=2)
-def request_aggregate_bars(ticker: str, timeframe: str, multiplier: int, date_start: str, date_end: str, limit: int):
+def request_aggregate_bars(ticker: str, timeframe: str, multiplier: int, date_start: int, date_end: int, limit: int):
     global retry_counter
 
     url = (

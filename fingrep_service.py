@@ -3,7 +3,6 @@ from datetime import datetime, date, timezone, timedelta
 import inspect
 from time import perf_counter
 from typing import List
-
 import numpy as np
 from massive.websocket.models import WebSocketMessage, Feed, Market
 import pandas as pd
@@ -288,22 +287,33 @@ def fetch_and_update_market_metrics(ticker_id_map:dict):
         logger.error(f"fetch_and_update_market_metrics couldn't update market metrics for date {utils.get_utc_date(config.days)}.")
 
 
-def _get_utc_market_hours(date_obj: date) -> tuple[datetime, datetime, datetime, datetime]:
+def _get_utc_market_hours(date_obj: date) -> tuple[datetime, datetime, datetime, datetime, datetime]:
     market_open_utc = utils.us_market_open_utc(date_obj)
     premarket_open_utc = market_open_utc - timedelta(hours=5.5)
+    overnight_open_utc = premarket_open_utc - timedelta(hours=7)
     market_close_utc = market_open_utc + timedelta(hours=6.5)
     aftermarket_close_utc = market_close_utc + timedelta(hours=4)
-    return premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc
+    return overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc
 
 
-def _build_bar_dict(ohlcv_dict: dict, share_id: int, bar_datetime: datetime, market_open: datetime, market_close: datetime) -> dict:
+def _build_bar_dict(ohlcv_dict: dict, share_id: int, bar_datetime: datetime, overnight_open: datetime, premarket_open: datetime, market_open: datetime, market_close: datetime) -> dict:
+
+    if overnight_open <= bar_datetime < premarket_open:
+        session = 3
+    elif premarket_open <= bar_datetime < market_open:
+        session = 0
+    elif market_open <= bar_datetime < market_close:
+        session = 1
+    else:
+        session = 2
+
     return {
-        'datetime': bar_datetime,
+        'datetime': bar_datetime.replace(tzinfo=None),
         'close': ohlcv_dict['c'],
         'high': ohlcv_dict['h'],
         'low': ohlcv_dict['l'],
         'open': ohlcv_dict['o'],
-        'session': 0 if bar_datetime.time() < market_open.time() else 1 if bar_datetime.time() < market_close.time() else 2,
+        'session': session,
         'time': bar_datetime.hour * 100 + bar_datetime.minute,
         'volume': int(ohlcv_dict['v']),
         'vwap': ohlcv_dict['vw'],
@@ -312,8 +322,8 @@ def _build_bar_dict(ohlcv_dict: dict, share_id: int, bar_datetime: datetime, mar
 
 
 def insert_minute_bars_for_date(tickers: dict[str,int], date_obj: date, flat_file: bool):
-    premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(date_obj)
-    date_start = int(premarket_open_utc.timestamp() * 1000)
+    overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(date_obj)
+    date_start = int(overnight_open_utc.timestamp() * 1000)
     date_end = int(aftermarket_close_utc.timestamp() * 1000)
     insert_list = []
     if flat_file:
@@ -335,16 +345,14 @@ def insert_minute_bars_for_date(tickers: dict[str,int], date_obj: date, flat_fil
     else:
         check_duplicate = True
         for ticker, share_id in tickers.items():
-            print(ticker)
             data = polygon_service.request_aggregate_bars(ticker=ticker, timeframe="minute", multiplier=1, date_start=date_start, date_end=date_end, limit=50000)
             if data is None or 'results' not in data: continue
             for ohlcv_dict in data['results']:
-                bar_datetime = datetime.fromtimestamp(ohlcv_dict['t'] / 1000, timezone.utc).replace(tzinfo=None)
-                insert_dict = _build_bar_dict(ohlcv_dict, share_id,bar_datetime, market_open_utc, market_close_utc)
+                bar_datetime = datetime.fromtimestamp(ohlcv_dict['t'] / 1000, timezone.utc)
+                insert_dict = _build_bar_dict(ohlcv_dict, share_id, bar_datetime, overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc)
                 insert_list.append(insert_dict)
             if len(insert_list) > 10_000:
-                clickhouse_service.insert_timeframe_1m(insert_list=insert_list, date_obj=date_obj,
-                                                       check_duplicates=check_duplicate)
+                clickhouse_service.insert_timeframe_1m(insert_list=insert_list, date_obj=date_obj, check_duplicates=check_duplicate)
                 check_duplicate = False
                 insert_list.clear()
         clickhouse_service.insert_timeframe_1m(insert_list=insert_list, date_obj=date_obj, check_duplicates=check_duplicate, chunk_size=10_000)
@@ -357,15 +365,15 @@ def insert_minute_bars_for_ticker(ticker: str, share_id: int, date_start: date, 
     while date_iter < date_end:
         if date_iter.weekday() <= 4:
             # UTC market hours schedule
-            premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(date_iter)
-            request_date_start = str(int(premarket_open_utc.timestamp() * 1000))
-            request_date_end = str(int(aftermarket_close_utc.timestamp() * 1000))
+            overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(date_iter)
+            request_date_start = int(overnight_open_utc.timestamp() * 1000)
+            request_date_end = int(aftermarket_close_utc.timestamp() * 1000)
             # Request data
             data = polygon_service.request_aggregate_bars(ticker=ticker, timeframe="minute", multiplier=1, date_start=request_date_start, date_end=request_date_end, limit=50000)
             if isinstance(data, dict) and 'results' in data:
                 for ohlcv_dict in data['results']:
-                    bar_datetime = datetime.fromtimestamp(ohlcv_dict['t'] / 1000, timezone.utc).replace(tzinfo=None)
-                    insert_dict = _build_bar_dict(ohlcv_dict, share_id, bar_datetime, market_open_utc, market_close_utc)
+                    bar_datetime_utc = datetime.fromtimestamp(ohlcv_dict['t'] / 1000, timezone.utc)
+                    insert_dict = _build_bar_dict(ohlcv_dict, share_id, bar_datetime_utc, overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc)
                     insert_list.append(insert_dict)
         date_iter = date_iter + timedelta(days=1)
     # Insert data
@@ -377,7 +385,7 @@ def run_aggregates_stream(subscription: str):
     agg_dict = {}
     flush_timer = None
     flush_lock = Lock()
-    premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(get_utc_date(days=0,as_str=False))
+    overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(get_utc_date(days=0,as_str=False))
     existing_tickers = db_ops.get_existing_tickers()
 
     def _flush():
@@ -393,8 +401,15 @@ def run_aggregates_stream(subscription: str):
 
             try:
                 clickhouse_service.insert_timeframe_1m(insert_list=insert_list, check_duplicates=False)
-                elapsed = perf_counter() - start
-                print(f"Inserted {len(insert_list)} rows in {elapsed:.2f} seconds at {datetime.now()}")
+
+                logger.info(
+                    "Batch inserted | rows=%d | elapsed=%.3fs | first_bar=%s | last_bar=%s",
+                    len(insert_list),
+                    perf_counter() - start,
+                    min(row['datetime'] for row in insert_list),
+                    max(row['datetime'] for row in insert_list)
+                )
+
                 agg_dict.clear()
             except Exception as e:
                 logger.exception(f"Flush failed: {e}")
@@ -420,8 +435,8 @@ def run_aggregates_stream(subscription: str):
             share_id = existing_tickers.get(m.symbol)
             if share_id is None: continue
             ts = m.start_timestamp // 1000
-            bar_datetime = datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None)
-            insert_dict = _build_bar_dict({'o': m.open, 'h': m.high, 'l': m.low, 'c': m.close, 'v': m.volume, 'vw': m.vwap}, share_id, bar_datetime, market_open_utc, market_close_utc)
+            bar_datetime = datetime.fromtimestamp(ts, timezone.utc)
+            insert_dict = _build_bar_dict({'o': m.open, 'h': m.high, 'l': m.low, 'c': m.close, 'v': m.volume, 'vw': m.vwap}, share_id, bar_datetime, overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc)
             agg_dict[(share_id, ts)] = insert_dict
 
         # restart the idle timer after every websocket batch
