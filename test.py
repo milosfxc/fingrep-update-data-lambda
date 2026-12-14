@@ -13,7 +13,7 @@ if __name__ == "__main__":
     #     print(ticker)
         # insert_minute_bars_for_ticker(ticker, share_id,  date(2026, 11, 2), date(2026, 11, 3))
     # ts = time.perf_counter()
-    # insert_minute_bars_for_date(get_existing_tickers(), date(2026, 10, 27), True)
+    insert_minute_bars_for_date({'AAL': 5005}, date(2026, 12, 14), False)
     # print(time.perf_counter() - ts)
     # start_date, end_date = datetime.strptime(config.days_range[0], "%Y-%m-%d").date(), datetime.strptime(config.days_range[1],
     #                                                                                               "%Y-%m-%d").date()
@@ -26,4 +26,4 @@ if __name__ == "__main__":
     #     print("######")
     #     start_date += timedelta(days=1)
     # fingrep_service.get_splits()
-    insert_minute_bars_for_ticker('AAL', 5005,  date(2026, 12, 10), date(2026, 12, 11))
+    #insert_minute_bars_for_ticker('AAL', 5005,  date(2026, 12, 10), date(2026, 12, 11))

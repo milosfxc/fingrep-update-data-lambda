@@ -1,6 +1,7 @@
 import sys
 from datetime import datetime, date, timezone, timedelta
 import inspect
+from functools import lru_cache
 from time import perf_counter
 from typing import List
 import numpy as np
@@ -23,8 +24,9 @@ pd.set_option('display.max_rows', None)  # Show all rows
 pd.set_option('display.max_columns', None)  # Show all columns
 pd.set_option('display.width', None)  # To allow the console to use the full width
 pd.set_option("future.no_silent_downcasting", True)
-from config import logger, scale_factor
-from threading import Lock, Timer
+from config import logger
+from threading import Lock, Timer, current_thread
+
 
 def call_and_update_market_breadth(date):
     db_ops.update_market_breadth(date)
@@ -287,6 +289,7 @@ def fetch_and_update_market_metrics(ticker_id_map:dict):
         logger.error(f"fetch_and_update_market_metrics couldn't update market metrics for date {utils.get_utc_date(config.days)}.")
 
 
+@lru_cache
 def _get_utc_market_hours(date_obj: date) -> tuple[datetime, datetime, datetime, datetime, datetime]:
     market_open_utc = utils.us_market_open_utc(date_obj)
     premarket_open_utc = market_open_utc - timedelta(hours=5.5)
@@ -296,16 +299,41 @@ def _get_utc_market_hours(date_obj: date) -> tuple[datetime, datetime, datetime,
     return overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc
 
 
-def _build_bar_dict(ohlcv_dict: dict, share_id: int, bar_datetime: datetime, overnight_open: datetime, premarket_open: datetime, market_open: datetime, market_close: datetime) -> dict:
+def _get_session(bar: datetime | pl.Expr, trading_date: date) -> int | pl.Expr | None:
+    overnight, premarket, market_open, market_close, aftermarket_close = _get_utc_market_hours(trading_date)
 
-    if overnight_open <= bar_datetime < premarket_open:
-        session = 3
-    elif premarket_open <= bar_datetime < market_open:
-        session = 0
-    elif market_open <= bar_datetime < market_close:
-        session = 1
-    else:
-        session = 2
+    sessions = (
+        (overnight, premarket, 3),
+        (premarket, market_open, 0),
+        (market_open, market_close, 1),
+        (market_close, aftermarket_close, 2),
+    )
+
+    if isinstance(bar, datetime):
+        for start, end, session in sessions:
+            if start <= bar < end:
+                return session
+
+        return None
+
+    return pl.coalesce([
+        pl.when(
+            bar.is_between(
+                start.replace(tzinfo=None),
+                end.replace(tzinfo=None),
+                closed="left"
+            )
+        ).then(session)
+        for start, end, session in sessions
+    ]).cast(pl.UInt8)
+
+
+def _build_bar_dict(ohlcv_dict: dict, share_id: int, bar_datetime: datetime, trading_date: date) -> dict | None:
+
+    session = _get_session(bar_datetime, trading_date)
+
+    if session is None:
+        return None
 
     return {
         'datetime': bar_datetime.replace(tzinfo=None),
@@ -313,7 +341,7 @@ def _build_bar_dict(ohlcv_dict: dict, share_id: int, bar_datetime: datetime, ove
         'high': ohlcv_dict['h'],
         'low': ohlcv_dict['l'],
         'open': ohlcv_dict['o'],
-        'session': session,
+        'session': _get_session(bar_datetime, trading_date),
         'time': bar_datetime.hour * 100 + bar_datetime.minute,
         'volume': int(ohlcv_dict['v']),
         'vwap': ohlcv_dict['vw'],
@@ -322,9 +350,6 @@ def _build_bar_dict(ohlcv_dict: dict, share_id: int, bar_datetime: datetime, ove
 
 
 def insert_minute_bars_for_date(tickers: dict[str,int], date_obj: date, flat_file: bool):
-    overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(date_obj)
-    date_start = int(overnight_open_utc.timestamp() * 1000)
-    date_end = int(aftermarket_close_utc.timestamp() * 1000)
     insert_list = []
     if flat_file:
         df = aws_service.get_minute_aggregates(date_obj)
@@ -337,20 +362,29 @@ def insert_minute_bars_for_date(tickers: dict[str,int], date_obj: date, flat_fil
             pl.col('datetime').dt.strftime("%H%M").cast(pl.UInt16).alias('time'),
             pl.col('volume').cast(pl.UInt64),
             pl.lit(0).cast(pl.Float32).alias('vwap'),
-            pl.when(pl.col('datetime') < market_open_utc.replace(tzinfo=None)).then(0).when(pl.col('datetime') < market_close_utc.replace(tzinfo=None)).then(1).otherwise(2).cast(pl.UInt8).alias('session')
+            _get_session(pl.col('datetime'), date_obj).alias('session'),
         )
         df = df.drop(['ticker', 'window_start', 'transactions'])
         df = df.sort(['share_id', 'datetime'])
         clickhouse_service.insert_timeframe_1m(insert_list=df.to_dicts(), date_obj=date_obj, check_duplicates=True, chunk_size=500_000)
     else:
+        overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(date_obj)
         check_duplicate = True
         for ticker, share_id in tickers.items():
-            data = polygon_service.request_aggregate_bars(ticker=ticker, timeframe="minute", multiplier=1, date_start=date_start, date_end=date_end, limit=50000)
+            data = polygon_service.request_aggregate_bars(ticker=ticker,
+                                                          timeframe="minute",
+                                                          multiplier=1,
+                                                          date_start=int(overnight_open_utc.timestamp() * 1000),
+                                                          date_end=int(aftermarket_close_utc.timestamp() * 1000),
+                                                          limit=50000)
             if data is None or 'results' not in data: continue
             for ohlcv_dict in data['results']:
                 bar_datetime = datetime.fromtimestamp(ohlcv_dict['t'] / 1000, timezone.utc)
-                insert_dict = _build_bar_dict(ohlcv_dict, share_id, bar_datetime, overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc)
-                insert_list.append(insert_dict)
+                insert_dict = _build_bar_dict(ohlcv_dict, share_id, bar_datetime, date_obj)
+                if insert_dict:
+                    insert_list.append(insert_dict)
+                else:
+                    logger.warning(f'_build_bar_dict returned None for {ohlcv_dict} at {bar_datetime}.')
             if len(insert_list) > 10_000:
                 clickhouse_service.insert_timeframe_1m(insert_list=insert_list, date_obj=date_obj, check_duplicates=check_duplicate)
                 check_duplicate = False
@@ -373,75 +407,111 @@ def insert_minute_bars_for_ticker(ticker: str, share_id: int, date_start: date, 
             if isinstance(data, dict) and 'results' in data:
                 for ohlcv_dict in data['results']:
                     bar_datetime_utc = datetime.fromtimestamp(ohlcv_dict['t'] / 1000, timezone.utc)
-                    insert_dict = _build_bar_dict(ohlcv_dict, share_id, bar_datetime_utc, overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc)
-                    insert_list.append(insert_dict)
+                    insert_dict = _build_bar_dict(ohlcv_dict, share_id, bar_datetime_utc, date_iter)
+                    if insert_dict:
+                        insert_list.append(insert_dict)
+                    else:
+                        logger.warning(f'_build_bar_dict returned None for {ohlcv_dict} at {bar_datetime_utc}.')
         date_iter = date_iter + timedelta(days=1)
     # Insert data
     if insert_list:
         clickhouse_service.insert_timeframe_1m(insert_list=insert_list, share_id=share_id)
 
 
+TRADING_DATE_OFFSET = timedelta(hours=1)
+
+
 def run_aggregates_stream(subscription: str):
     agg_dict = {}
     flush_timer = None
     flush_lock = Lock()
-    overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc, aftermarket_close_utc = _get_utc_market_hours(get_utc_date(days=0,as_str=False))
     existing_tickers = db_ops.get_existing_tickers()
 
+    logger.info("Loaded %d tickers", len(existing_tickers))
+
     def _flush():
-        nonlocal agg_dict, flush_timer
+        nonlocal flush_timer
 
         with flush_lock:
+            if flush_timer is not current_thread():
+                return
+
+            flush_timer = None
+
             if not agg_dict:
-                flush_timer = None
                 return
 
             insert_list = list(agg_dict.values())
             start = perf_counter()
 
             try:
-                clickhouse_service.insert_timeframe_1m(insert_list=insert_list, check_duplicates=False)
+                clickhouse_service.insert_timeframe_1m(insert_list=insert_list,check_duplicates=False)
 
-                logger.info(
-                    "Batch inserted | rows=%d | elapsed=%.3fs | first_bar=%s | last_bar=%s",
-                    len(insert_list),
-                    perf_counter() - start,
-                    min(row['datetime'] for row in insert_list),
-                    max(row['datetime'] for row in insert_list)
-                )
+            except Exception:
+                logger.exception("Batch insertion failed | rows=%d", len(insert_list))
+                return
 
-                agg_dict.clear()
-            except Exception as e:
-                logger.exception(f"Flush failed: {e}")
-            finally:
-                flush_timer = None
+            agg_dict.clear()
+
+            logger.info(
+                "Batch inserted | rows=%d | elapsed=%.3fs | first_bar=%s | last_bar=%s",
+                len(insert_list),
+                perf_counter() - start,
+                min(row['datetime'] for row in insert_list),
+                max(row['datetime'] for row in insert_list)
+            )
 
     def _schedule_flush():
         nonlocal flush_timer
 
-        with flush_lock:
-            if flush_timer is not None:
-                flush_timer.cancel()
+        # Caller must already hold flush_lock.
+        if flush_timer is not None:
+            flush_timer.cancel()
 
-            flush_timer = Timer(
-                config.FLUSH_AFTER_IDLE_SECONDS,
-                _flush
-            )
-            flush_timer.daemon = True
-            flush_timer.start()
+        flush_timer = Timer(
+            config.FLUSH_AFTER_IDLE_SECONDS,
+            _flush
+        )
+        flush_timer.daemon = True
+        flush_timer.start()
 
     def _handle_aggregates(msgs: List[WebSocketMessage]):
+        batch = {}
+
         for m in msgs:
             share_id = existing_tickers.get(m.symbol)
-            if share_id is None: continue
+
+            if share_id is None:
+                continue
+
             ts = m.start_timestamp // 1000
             bar_datetime = datetime.fromtimestamp(ts, timezone.utc)
-            insert_dict = _build_bar_dict({'o': m.open, 'h': m.high, 'l': m.low, 'c': m.close, 'v': m.volume, 'vw': m.vwap}, share_id, bar_datetime, overnight_open_utc, premarket_open_utc, market_open_utc, market_close_utc)
-            agg_dict[(share_id, ts)] = insert_dict
+            trading_date = (bar_datetime - TRADING_DATE_OFFSET).date()
 
-        # restart the idle timer after every websocket batch
-        if agg_dict:
-            _schedule_flush()
+            insert_dict = _build_bar_dict(
+                {
+                    'o': m.open,
+                    'h': m.high,
+                    'l': m.low,
+                    'c': m.close,
+                    'v': m.volume,
+                    'vw': m.vwap
+                },
+                share_id,
+                bar_datetime,
+                trading_date
+            )
 
-    ws = polygon_service.create_ws_client([subscription], Feed.Delayed, Market.Stocks, False)
+            if insert_dict is None:
+                continue
+
+            batch[(share_id, ts)] = insert_dict
+
+        if batch:
+            with flush_lock:
+                agg_dict.update(batch)
+                _schedule_flush()
+
+    ws = polygon_service.create_ws_client([subscription], Feed.Delayed, Market.Stocks,False)
+
     ws.run(handle_msg=_handle_aggregates)

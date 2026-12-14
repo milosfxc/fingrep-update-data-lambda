@@ -5,7 +5,7 @@ from ConnType import DBLocation
 import logging
 from edgar import set_identity
 # stock market data config
-days_range = ['2026-06-01', '2026-06-08']
+days_range = ['2026-12-07', '2026-12-11']
 days = 1 # Offset from current date
 years = 5 # OHLCV daily data
 days_1m = 5 # OHLCV 1m data

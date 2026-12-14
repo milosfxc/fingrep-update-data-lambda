@@ -1,4 +1,5 @@
 import concurrent
+import sys
 import time
 import clickhouse_service
 import utils
@@ -31,6 +32,7 @@ def get_stock_data():
             startt_time = time.perf_counter()
             fingrep_service.insert_grouped_daily_bars(df_grouped_daily_existing.copy(), dt)
             logger.info(time.perf_counter() - startt_time)
+            return
             # Update 1m timeframe for existing tickers
         if ENABLE_UPDATE_EXISTING_TICKERS_1M_TIMEFRAME:
             fingrep_service.insert_minute_bars_for_date(existing_tickers, get_utc_date(config.days,as_str=False), config.ENABLE_FLAT_FILE_1M_TIMEFRAME)
